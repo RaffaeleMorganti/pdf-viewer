@@ -97,7 +97,7 @@
 
   function createLayer() {
     var layer = document.createElement('div');
-    layer.className = 'page-flip-layer';
+    layer.style.position = 'fixed';
     var container = getViewerContainer();
     var rect = container ? container.getBoundingClientRect()
       : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
@@ -120,7 +120,7 @@
     if (!(resScale > 0)) resScale = 1;
 
     var el = document.createElement('canvas');
-    el.className = 'page-flip-snap';
+    el.style.position = 'absolute';
     el.width = Math.max(1, Math.round(rect.width * resScale));
     el.height = Math.max(1, Math.round(rect.height * resScale));
     el.style.left = (rect.left - layerRect.left) + 'px';
