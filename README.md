@@ -15,8 +15,8 @@ Since version 2, it also requires to be served from HTTP server due to changes i
 If you want to add features feel free to make a PR.
 To help you to understand how it works here a list of modified files in order to accomplish this result:
 
-| Path | Files | Diffs |
-| --- | --- | --- |
+| Type | Path | Files | Diffs |
+| --- | --- | --- | --- |
 | HTML | ./pdfjs/web/ | index.html | included links to custom js and css |
 | JS | ./pdf-turn/ | page-flip.js | ***NEW*** |
 | CSS | ./pdf-turn/ | page-flip.css | ***NEW*** |
