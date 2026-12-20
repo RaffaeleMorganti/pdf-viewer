@@ -1,6 +1,8 @@
 (function () {
   'use strict';
 
+  // Cover mode option: 'hard' or 'soft'
+  var coverMode = 'soft';
   var PAGE_MODE = 3;
   var PHASE1_MS = 230;
   var PHASE2_MS = 270;
@@ -26,6 +28,10 @@
 
   function isPageMode() {
     return !!(app && app.pdfViewer && app.pdfViewer.scrollMode === PAGE_MODE);
+  }
+
+  function isSoftCover() {
+    return coverMode === 'soft';
   }
 
   function getViewerContainer() {
@@ -141,7 +147,11 @@
 
   function setSnapTransform(el, origin, angle) {
     el.style.transformOrigin = origin;
-    el.style.transform = 'perspective(2400px) rotateY(' + angle + 'deg)';
+    if (isSoftCover()) {
+      el.style.transform = 'rotateY(' + angle + 'deg)';
+    } else {
+      el.style.transform = 'perspective(2400px) rotateY(' + angle + 'deg)';
+    }
   }
 
   function createOp(oldItems, direction, startPage, fromDrag) {
@@ -152,6 +162,34 @@
       made.layer.appendChild(el);
       oldEls.push(el);
     }
+
+    var softOverlay = null;
+    var softTurningIndex = 0;
+    var softTurningRect = null;
+    var softDpr = window.devicePixelRatio || 1;
+    var softOldSnap = null;
+    if (isSoftCover()) {
+      softTurningIndex = oldEls.length > 1
+        ? (direction > 0 ? oldEls.length - 1 : 0)
+        : 0;
+      softTurningRect = oldItems[softTurningIndex] ? oldItems[softTurningIndex].rect : null;
+      if (softTurningRect) {
+        softOverlay = document.createElement('canvas');
+        softOverlay.width = Math.max(1, Math.round(made.rect.width * softDpr));
+        softOverlay.height = Math.max(1, Math.round(made.rect.height * softDpr));
+        softOverlay.style.position = 'absolute';
+        softOverlay.style.left = '0px';
+        softOverlay.style.top = '0px';
+        softOverlay.style.width = made.rect.width + 'px';
+        softOverlay.style.height = made.rect.height + 'px';
+        softOverlay.style.pointerEvents = 'none';
+        softOverlay.style.zIndex = '5';
+        made.layer.appendChild(softOverlay);
+        softOldSnap = oldEls[softTurningIndex];
+        if (softOldSnap) softOldSnap.style.display = 'none';
+      }
+    }
+
     return {
       layer: made.layer,
       layerRect: made.rect,
@@ -162,6 +200,7 @@
       oldCount: oldItems.length,
       startPage: startPage || 0,
       fromDrag: !!fromDrag,
+      originYRatio: 0.5,
       newItems: null,
       newBuilt: false,
       underEls: [],
@@ -178,7 +217,19 @@
       phase2Started: false,
       checkTimer: null,
       timeoutTimer: null,
-      drag: null
+      drag: null,
+      softOverlay: softOverlay,
+      softTurningIndex: softTurningIndex,
+      softIncomingIndex: 0,
+      softTurningRect: softTurningRect,
+      softDpr: softDpr,
+      softOldSnap: softOldSnap,
+      softIncomingSnap: null,
+      softBackSnap: null,
+      softBehindSnap: null,
+      softSideGrip: false,
+      foldX: null,
+      foldY: null
     };
   }
 
@@ -206,6 +257,236 @@
     op = null;
   }
 
+  function clipPolygonHalf(poly, Mx, My, nx, ny, sign) {
+    var out = [];
+    var n = poly.length;
+    if (n === 0) return out;
+    for (var i = 0; i < n; i++) {
+      var cur = poly[i];
+      var prev = poly[(i + n - 1) % n];
+      var fc = sign * ((cur.x - Mx) * nx + (cur.y - My) * ny);
+      var fp = sign * ((prev.x - Mx) * nx + (prev.y - My) * ny);
+      var curIn = fc >= -1e-9;
+      var prevIn = fp >= -1e-9;
+      if (curIn) {
+        if (!prevIn) {
+          out.push(segIntersectLine(prev, cur, Mx, My, nx, ny));
+        }
+        out.push({ x: cur.x, y: cur.y });
+      } else {
+        if (prevIn) {
+          out.push(segIntersectLine(prev, cur, Mx, My, nx, ny));
+        }
+      }
+    }
+    return out;
+  }
+
+  function segIntersectLine(p1, p2, Mx, My, nx, ny) {
+    var d1 = (p1.x - Mx) * nx + (p1.y - My) * ny;
+    var d2 = (p2.x - Mx) * nx + (p2.y - My) * ny;
+    var denom = d1 - d2;
+    if (Math.abs(denom) < 1e-12) return { x: p1.x, y: p1.y };
+    var t = d1 / denom;
+    return { x: p1.x + (p2.x - p1.x) * t, y: p1.y + (p2.y - p1.y) * t };
+  }
+
+  function clipRectToHalfPlane(x0, y0, x1, y1, Mx, My, nx, ny, sign) {
+    var poly = [
+      { x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }
+    ];
+    return clipPolygonHalf(poly, Mx, My, nx, ny, sign);
+  }
+
+  function lineRectIntersections(Mx, My, nx, ny, x0, y0, x1, y1) {
+    var corners = [{ x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }];
+    var res = [];
+    for (var i = 0; i < 4; i++) {
+      var a = corners[i];
+      var b = corners[(i + 1) % 4];
+      var da = (a.x - Mx) * nx + (a.y - My) * ny;
+      var db = (b.x - Mx) * nx + (b.y - My) * ny;
+      if ((da >= 0) !== (db >= 0)) {
+        var t = da / (da - db);
+        res.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+      }
+    }
+    var uniq = [];
+    for (var k = 0; k < res.length; k++) {
+      var dup = false;
+      for (var l = 0; l < uniq.length; l++) {
+        if (Math.hypot(res[k].x - uniq[l].x, res[k].y - uniq[l].y) < 1e-6) { dup = true; break; }
+      }
+      if (!dup) uniq.push(res[k]);
+    }
+    return uniq;
+  }
+
+  function drawSoftFold(op, p) {
+    var ov = op.softOverlay;
+    if (!ov) return;
+    var pageRect = op.softTurningRect;
+    if (!pageRect) return;
+    var layerRect = op.layerRect;
+    var W = pageRect.width;
+    var H = pageRect.height;
+    var ox = pageRect.left - layerRect.left;
+    var oy = pageRect.top - layerRect.top;
+    var LW = layerRect.width;
+    var LH = layerRect.height;
+    var dpr = op.softDpr || 1;
+    var ctx = ov.getContext('2d');
+    if (!op.softBehindSnap && op.newItems && op.newItems.length) {
+      op.softBehindSnap = makeSnap(op.newItems[0], op.layerRect);
+    }
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, ov.width, ov.height);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    var dir = op.direction;
+    var originYRatio = (typeof op.originYRatio === 'number') ? op.originYRatio : 0.5;
+    var cornerX = dir > 0 ? W : 0;
+    var cornerY = op.softSideGrip ? (H / 2) : (originYRatio < 0.5 ? 0 : H);
+    var targetX = dir > 0 ? -W : W;
+    var targetY = op.softSideGrip ? cornerY : (cornerY === 0 ? H : 0);
+
+    var isDrag = !!op.drag;
+    var D;
+    if (isDrag && op.foldX != null && op.foldY != null) {
+      D = { x: op.foldX, y: op.foldY };
+    } else {
+      D = { x: cornerX + (targetX - cornerX) * p,
+            y: cornerY + (targetY - cornerY) * p };
+    }
+    if (op.softSideGrip) {
+      D.y = cornerY;
+    }
+    if (Math.abs(D.x - cornerX) < 0.5 && Math.abs(D.y - cornerY) < 0.5) {
+      D.x = cornerX + (dir > 0 ? -1 : 1);
+      D.y = cornerY + (cornerY === 0 ? 1 : -1);
+    }
+    if (op.softSideGrip) {
+      D.y = cornerY;
+    }
+
+    // Keep the fold from crossing the bound (spine) side: the crease must not
+    // intersect the spine edge within the page, so it cannot exceed the spine corners.
+    var boundX = dir > 0 ? 0 : W;
+    for (var ci = 0; ci < 60; ci++) {
+      var cdx = D.x - cornerX;
+      var cdy = D.y - cornerY;
+      if (Math.abs(cdy) < 1e-9) break;
+      var cMx = (cornerX + D.x) / 2;
+      var cMy = (cornerY + D.y) / 2;
+      var cy0 = cMy + (cdx * (cMx - boundX)) / cdy;
+      if (cy0 < 0 || cy0 > H) break;
+      if (cy0 < H / 2) D.y -= 2; else D.y += 2;
+      if (D.y < -H || D.y > 2 * H + H) break;
+    }
+
+    var n = { x: D.x - cornerX, y: D.y - cornerY };
+    var len = Math.hypot(n.x, n.y) || 1;
+    n.x /= len; n.y /= len;
+    var M = { x: (cornerX + D.x) / 2, y: (cornerY + D.y) / 2 };
+
+    // Behind page (C-side): incoming page flat and stationary.
+    var polyBehind = clipRectToHalfPlane(0, 0, W, H, M.x + 0, M.y, n.x, n.y, -1);
+    if (polyBehind.length >= 3) {
+      ctx.save();
+      ctx.beginPath();
+      for (var bi = 0; bi < polyBehind.length; bi++) {
+        var bpt = polyBehind[bi];
+        if (bi === 0) ctx.moveTo(ox + bpt.x, oy + bpt.y);
+        else ctx.lineTo(ox + bpt.x, oy + bpt.y);
+      }
+      ctx.closePath();
+      ctx.clip();
+      var behindSnap = op.softBehindSnap;
+      if (behindSnap) {
+        ctx.drawImage(behindSnap, ox, oy, W, H);
+      } else {
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // Unfolded (P-side): old page flat.
+    ctx.save();
+    var polyUnfold = clipRectToHalfPlane(0, 0, W, H, M.x, M.y, n.x, n.y, 1);
+    if (polyUnfold.length >= 3) {
+      ctx.beginPath();
+      for (var ui = 0; ui < polyUnfold.length; ui++) {
+        var upt = polyUnfold[ui];
+        if (ui === 0) ctx.moveTo(ox + upt.x, oy + upt.y);
+        else ctx.lineTo(ox + upt.x, oy + upt.y);
+      }
+      ctx.closePath();
+      ctx.clip();
+      if (op.softOldSnap) ctx.drawImage(op.softOldSnap, ox, oy, W, H);
+    }
+    ctx.restore();
+
+    // Folded flap (reflected C-side): incoming page rotated 180, can extend
+    // over the other half of the book.
+    var polyFold = clipRectToHalfPlane(0, 0, W, H, M.x, M.y, n.x, n.y, -1);
+    var polyFlap = [];
+    for (var rf = 0; rf < polyFold.length; rf++) {
+      var rpt = polyFold[rf];
+      var rd = (rpt.x - M.x) * n.x + (rpt.y - M.y) * n.y;
+      polyFlap.push({ x: rpt.x - 2 * rd * n.x, y: rpt.y - 2 * rd * n.y });
+    }
+    if (polyFlap.length >= 3) {
+      ctx.save();
+      // clip to layer bounds so flap can extend over adjacent page but not outside viewer
+      ctx.beginPath();
+      ctx.rect(0, 0, LW, LH);
+      ctx.clip();
+      ctx.beginPath();
+      for (var fi = 0; fi < polyFlap.length; fi++) {
+        var fpt = polyFlap[fi];
+        if (fi === 0) ctx.moveTo(ox + fpt.x, oy + fpt.y);
+        else ctx.lineTo(ox + fpt.x, oy + fpt.y);
+      }
+      ctx.closePath();
+      ctx.clip();
+      var snap = op.softBackSnap;
+      if (snap) {
+        var ar = 1 - 2 * n.x * n.x;
+        var br = -2 * n.x * n.y;
+        var cr = -2 * n.x * n.y;
+        var dr = 1 - 2 * n.y * n.y;
+        var er = M.x - ar * M.x - cr * M.y;
+        var fr = M.y - br * M.x - dr * M.y;
+        // map incoming page (rotated 180) into the flap, offset by page origin
+        ctx.transform(-ar, -br, -cr, -dr,
+          ox + ar * W + cr * H + er,
+          oy + br * W + dr * H + fr);
+        ctx.scale(1, -1);
+        ctx.translate(0, -H);
+        ctx.drawImage(snap, 0, 0, W, H);
+      } else {
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // Crease line shadow
+    var pts = lineRectIntersections(M.x, M.y, n.x, n.y, 0, 0, W, H);
+    if (pts.length >= 2) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(0,0,0,0.28)';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(ox + pts[0].x, oy + pts[0].y);
+      ctx.lineTo(ox + pts[1].x, oy + pts[1].y);
+      ctx.stroke();
+      ctx.restore();
+    }
+    return;
+  }
+
   function applyProgress(p) {
     if (!op) return;
     p = Math.max(0, Math.min(1, p));
@@ -213,7 +494,13 @@
 
     var dir = op.direction;
     var turnAngle = dir > 0 ? -90 : 90;
-    var turnOrigin = dir > 0 ? 'left center' : 'right center';
+    var originY = 'center';
+    if (isSoftCover() && typeof op.originYRatio === 'number') {
+      originY = Math.max(0, Math.min(100, Math.round(op.originYRatio * 100))) + '%';
+    }
+    var turnOrigin = dir > 0
+      ? ('left ' + originY)
+      : ('right ' + originY);
     var p1 = Math.min(1, p / 0.5);
     var p2 = Math.max(0, (p - 0.5) / 0.5);
 
@@ -251,6 +538,10 @@
 
     for (var j = 0; j < op.underEls.length; j++) {
       var under = op.underEls[j];
+      if (isSoftCover()) {
+        under.style.display = 'none';
+        continue;
+      }
       under.style.display = '';
       under.style.opacity = '1';
       setSnapTransform(under, 'center center', 0);
@@ -268,6 +559,10 @@
     if (op.newBuilt) {
       for (var k = 0; k < op.downEls.length; k++) {
         var down = op.downEls[k];
+        if (isSoftCover()) {
+          down.el.style.display = 'none';
+          continue;
+        }
         if (p2 <= 0) {
           down.el.style.display = 'none';
         } else {
@@ -276,6 +571,10 @@
           setSnapTransform(down.el, down.origin, down.startAngle * (1 - p2));
         }
       }
+    }
+
+    if (isSoftCover() && op.softOverlay) {
+      drawSoftFold(op, p);
     }
   }
 
@@ -448,6 +747,40 @@
       downEl.style.display = 'none';
       op.downEls.push({ el: downEl, origin: spec.origin, startAngle: spec.startAngle });
       op.layer.appendChild(downEl);
+    }
+
+    if (isSoftCover()) {
+      var incomingIndex = 0;
+      var grouped = (oldCount === 2 && newCount === 2);
+      if (grouped) {
+        incomingIndex = dir > 0 ? 0 : (newCount - 1);
+      }
+      op.softIncomingIndex = incomingIndex;
+      if (grouped) {
+        op.softBackSnap = newEls[incomingIndex] || null;
+      } else {
+        op.softBackSnap = null;
+      }
+      var behindIndex = -1;
+      if (underIndices && underIndices.length) {
+        behindIndex = underIndices[0];
+      } else if (newEls.length === 1) {
+        behindIndex = 0;
+      } else if (newEls.length > 1) {
+        behindIndex = dir > 0 ? (newCount - 1) : 0;
+      }
+      if (behindIndex >= 0 && behindIndex < newEls.length) {
+        op.softBehindSnap = newEls[behindIndex];
+      } else {
+        op.softBehindSnap = newEls.length ? newEls[0] : null;
+      }
+      op.softIncomingSnap = op.softBehindSnap;
+      for (var hu = 0; hu < op.underEls.length; hu++) {
+        if (op.underEls[hu]) op.underEls[hu].style.display = 'none';
+      }
+      for (var hd = 0; hd < op.downEls.length; hd++) {
+        if (op.downEls[hd] && op.downEls[hd].el) op.downEls[hd].el.style.display = 'none';
+      }
     }
 
     op.newItems = newItems;
@@ -684,7 +1017,8 @@
         startX: evt.clientX,
         startY: evt.clientY,
         direction: hit.direction,
-        pageRect: hit.pageRect
+        pageRect: hit.pageRect,
+        side: true
       };
       var pendingContainer = getViewerContainer();
       if (pendingContainer) {
@@ -705,6 +1039,16 @@
     suppressClickUntil = Date.now() + CLICK_SUPPRESS_MS;
 
     op = createOp(oldItems, hit.direction, app.page, true);
+    op.originYRatio = Math.max(0, Math.min(1,
+      (evt.clientY - hit.pageRect.top) / Math.max(1, hit.pageRect.height)));
+    if (isSoftCover()) {
+      op.softSideGrip = !!hit.side;
+      if (op.softSideGrip) op.originYRatio = 0.5;
+    }
+    if (isSoftCover() && op.softTurningRect) {
+      op.foldX = evt.clientX - op.softTurningRect.left;
+      op.foldY = evt.clientY - op.softTurningRect.top;
+    }
     op.mode = 'drag';
     op.drag = {
       pointerId: evt.pointerId,
@@ -712,7 +1056,8 @@
       startY: evt.clientY,
       pageWidth: hit.pageRect.width,
       ratio: 0,
-      moved: false
+      moved: false,
+      originYRatio: op.originYRatio
     };
     applyProgress(0);
 
@@ -745,6 +1090,16 @@
       }
       suppressClickUntil = Date.now() + CLICK_SUPPRESS_MS;
       op = createOp(oldItems, pg.direction, app.page, true);
+      op.originYRatio = Math.max(0, Math.min(1,
+        (pg.startY - pg.pageRect.top) / Math.max(1, pg.pageRect.height)));
+      if (isSoftCover()) {
+        op.softSideGrip = !!pg.side;
+        if (op.softSideGrip) op.originYRatio = 0.5;
+      }
+      if (isSoftCover() && op.softTurningRect) {
+        op.foldX = pg.startX - op.softTurningRect.left;
+        op.foldY = pg.startY - op.softTurningRect.top;
+      }
       op.mode = 'drag';
       op.drag = {
         pointerId: pg.pointerId,
@@ -752,7 +1107,8 @@
         startY: pg.startY,
         pageWidth: pg.pageRect.width,
         ratio: 0,
-        moved: true
+        moved: true,
+        originYRatio: op.originYRatio
       };
       applyProgress(0);
 
@@ -783,6 +1139,10 @@
     if (dx < 0) dx = 0;
     var ratio = Math.max(0, Math.min(1, dx / drag.pageWidth));
     drag.ratio = ratio;
+    if (isSoftCover() && op.softTurningRect) {
+      op.foldX = evt.clientX - op.softTurningRect.left;
+      op.foldY = evt.clientY - op.softTurningRect.top;
+    }
     if (drag.moved && !op.navStarted) beginPageMove();
     applyProgress(ratio);
     evt.preventDefault();
@@ -913,6 +1273,7 @@
         if (!op) container.style.cursor = '';
       });
     }
+
   }
 
   document.addEventListener('webviewerloaded', function () {
