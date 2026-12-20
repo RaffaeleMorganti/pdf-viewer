@@ -1,8 +1,9 @@
 (function () {
   'use strict';
 
-  // Cover mode option: 'hard' or 'soft'
-  var coverMode = 'soft';
+  // Cover mode: 'soft' draws a 2D folded corner; 'hard' rotates pages in 3D.
+  var coverMode = 'hard';
+  var SOFT = coverMode === 'soft';
   var PAGE_MODE = 3;
   var PHASE1_MS = 230;
   var PHASE2_MS = 270;
@@ -17,55 +18,88 @@
     window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 
   var app = null;
-  var eventBus = null;
   var op = null;
   var pendingGrip = null;
   var suppressClickUntil = 0;
 
-  function duration(ms) {
-    return REDUCED_MOTION ? 1 : ms;
-  }
-
+  function duration(ms) { return REDUCED_MOTION ? 1 : ms; }
+  function clamp(value, min, max) { return Math.max(min, Math.min(max, value)); }
+  function px(value) { return parseFloat(value) || 0; }
   function isPageMode() {
     return !!(app && app.pdfViewer && app.pdfViewer.scrollMode === PAGE_MODE);
   }
-
-  function isSoftCover() {
-    return coverMode === 'soft';
-  }
-
-  function getViewerContainer() {
-    return document.getElementById('viewerContainer');
-  }
+  function getViewerContainer() { return document.getElementById('viewerContainer'); }
 
   function getDisplayedPages() {
     var viewer = document.getElementById('viewer');
-    if (!viewer) return [];
-    return Array.prototype.slice.call(viewer.querySelectorAll('.page'));
+    return viewer ? Array.prototype.slice.call(viewer.querySelectorAll('.page')) : [];
   }
 
   function getPageCanvas(pageEl) {
     return pageEl.querySelector('.canvasWrapper canvas') || pageEl.querySelector('canvas');
   }
 
-  function pageHasCanvas(pageEl) {
-    var canvas = getPageCanvas(pageEl);
-    return !!(canvas && canvas.width > 0 && canvas.height > 0);
+  // The page element has a transparent border and padding that form the gap
+  // between pages. Only the content box is visible, so snapshots and folds
+  // use this rect to keep that gap intact.
+  function getContentRect(pageEl) {
+    var box = pageEl.getBoundingClientRect();
+    var style = window.getComputedStyle(pageEl);
+    var left = px(style.borderLeftWidth) + px(style.paddingLeft);
+    var top = px(style.borderTopWidth) + px(style.paddingTop);
+    var right = px(style.borderRightWidth) + px(style.paddingRight);
+    var bottom = px(style.borderBottomWidth) + px(style.paddingBottom);
+    return {
+      left: box.left + left,
+      top: box.top + top,
+      right: box.right - right,
+      bottom: box.bottom - bottom,
+      width: Math.max(1, box.width - left - right),
+      height: Math.max(1, box.height - top - bottom)
+    };
   }
 
   function pageIsRendered(pageEl) {
-    if (!pageHasCanvas(pageEl)) return false;
+    var canvas = getPageCanvas(pageEl);
+    if (!canvas || canvas.width <= 0 || canvas.height <= 0) return false;
     var num = parseInt(pageEl.getAttribute('data-page-number'), 10);
     var constants = window.PDFViewerApplicationConstants;
     var rs = constants && constants.RenderingStates;
     var pageView = app.pdfViewer && app.pdfViewer.getPageView
-      ? app.pdfViewer.getPageView(num - 1)
-      : null;
+      ? app.pdfViewer.getPageView(num - 1) : null;
     if (rs && pageView && typeof pageView.renderingState === 'number') {
       return pageView.renderingState === rs.FINISHED;
     }
     return !pageEl.classList.contains('loadingIcon') &&
       !pageEl.classList.contains('loading');
+  }
+
+  function allDisplayedRendered() {
+    var pages = getDisplayedPages();
+    if (!pages.length) return false;
+    for (var i = 0; i < pages.length; i++) {
+      if (!pageIsRendered(pages[i])) return false;
+    }
+    return true;
+  }
+
+  function sortedNumbers(items) {
+    return items.map(function (item) { return item.pageNumber; })
+      .sort(function (a, b) { return a - b; });
+  }
+
+  function displayedNumbers() {
+    return sortedNumbers(getDisplayedPages().map(function (pageEl) {
+      return { pageNumber: parseInt(pageEl.getAttribute('data-page-number'), 10) };
+    }));
+  }
+
+  function sameNumbers(a, b) {
+    if (!a || !b || a.length !== b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
   }
 
   function captureItems() {
@@ -76,7 +110,7 @@
       var pageEl = pages[i];
       var canvas = getPageCanvas(pageEl);
       if (!canvas || canvas.width <= 0 || canvas.height <= 0) return null;
-      var rect = pageEl.getBoundingClientRect();
+      var rect = getContentRect(pageEl);
       if (rect.width < 2 || rect.height < 2) return null;
       items.push({
         canvas: canvas,
@@ -88,29 +122,18 @@
     return items;
   }
 
-  function sameNumbers(a, b) {
-    if (!a || !b || a.length !== b.length) return false;
-    for (var i = 0; i < a.length; i++) {
-      if (a[i] !== b[i]) return false;
-    }
-    return true;
-  }
-
-  function sortedNumbers(items) {
-    return items.map(function (item) { return item.pageNumber; })
-      .sort(function (a, b) { return a - b; });
-  }
-
   function createLayer() {
     var layer = document.createElement('div');
-    layer.style.position = 'fixed';
     var container = getViewerContainer();
     var rect = container ? container.getBoundingClientRect()
       : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+    layer.style.position = 'fixed';
     layer.style.left = rect.left + 'px';
     layer.style.top = rect.top + 'px';
     layer.style.width = rect.width + 'px';
     layer.style.height = rect.height + 'px';
+    layer.style.overflow = 'hidden';
+    layer.style.pointerEvents = 'none';
     var bg = window.getComputedStyle(document.body).backgroundColor;
     if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') {
       layer.style.backgroundColor = bg;
@@ -121,115 +144,130 @@
 
   function makeSnap(item, layerRect) {
     var rect = item.rect;
-    var dpr = window.devicePixelRatio || 1;
-    var resScale = Math.min(dpr, MAX_SNAP_DIM / rect.width, MAX_SNAP_DIM / rect.height);
-    if (!(resScale > 0)) resScale = 1;
-
+    var scale = Math.min(
+      window.devicePixelRatio || 1,
+      MAX_SNAP_DIM / rect.width,
+      MAX_SNAP_DIM / rect.height
+    );
+    if (!(scale > 0)) scale = 1;
+    var width = Math.max(1, Math.round(rect.width * scale));
+    var height = Math.max(1, Math.round(rect.height * scale));
     var el = document.createElement('canvas');
+    el.width = width;
+    el.height = height;
     el.style.position = 'absolute';
-    el.width = Math.max(1, Math.round(rect.width * resScale));
-    el.height = Math.max(1, Math.round(rect.height * resScale));
     el.style.left = (rect.left - layerRect.left) + 'px';
     el.style.top = (rect.top - layerRect.top) + 'px';
     el.style.width = rect.width + 'px';
     el.style.height = rect.height + 'px';
-
     var ctx = el.getContext('2d');
     ctx.fillStyle = '#fff';
-    ctx.fillRect(0, 0, el.width, el.height);
+    ctx.fillRect(0, 0, width, height);
     try {
-      ctx.drawImage(item.canvas, 0, 0, el.width, el.height);
+      ctx.drawImage(item.canvas, 0, 0, width, height);
     } catch (e) {
       // Keep the white fallback.
     }
     return el;
   }
 
+  function snapTransform(angle) {
+    var rotate = 'rotateY(' + angle + 'deg)';
+    return SOFT ? rotate : 'perspective(2400px) ' + rotate;
+  }
+
   function setSnapTransform(el, origin, angle) {
     el.style.transformOrigin = origin;
-    if (isSoftCover()) {
-      el.style.transform = 'rotateY(' + angle + 'deg)';
-    } else {
-      el.style.transform = 'perspective(2400px) rotateY(' + angle + 'deg)';
+    el.style.transform = snapTransform(angle);
+  }
+
+  // Hard-mode shading: an overlay that copies a page's position and rotation
+  // and darkens the side near the hinge, fading to transparent.
+  function createShadow(snap, origin) {
+    var shadow = document.createElement('div');
+    shadow.style.position = 'absolute';
+    shadow.style.left = snap.style.left;
+    shadow.style.top = snap.style.top;
+    shadow.style.width = snap.style.width;
+    shadow.style.height = snap.style.height;
+    shadow.style.pointerEvents = 'none';
+    shadow.style.display = 'none';
+    shadow.style.background = origin.indexOf('left') === 0
+      ? 'linear-gradient(to right, rgba(0, 0, 0, 0.35), rgba(0, 0, 0, 0) 70%)'
+      : 'linear-gradient(to left, rgba(0, 0, 0, 0.35), rgba(0, 0, 0, 0) 70%)';
+    if (snap.parentNode) snap.parentNode.insertBefore(shadow, snap.nextSibling);
+    return shadow;
+  }
+
+  function setShadow(shadow, origin, angle) {
+    if (!shadow) return;
+    var opacity = Math.sin(Math.min(Math.PI / 2, Math.abs(angle) * Math.PI / 180));
+    if (opacity < 0.02) {
+      shadow.style.display = 'none';
+      return;
     }
+    shadow.style.display = '';
+    shadow.style.transformOrigin = origin;
+    shadow.style.transform = snapTransform(angle);
+    shadow.style.opacity = opacity.toFixed(3);
+  }
+
+  function createSoftState(layerRect, turningRect, gap, oldSnap) {
+    var dpr = window.devicePixelRatio || 1;
+    var overlay = document.createElement('canvas');
+    overlay.width = Math.max(1, Math.round(layerRect.width * dpr));
+    overlay.height = Math.max(1, Math.round(layerRect.height * dpr));
+    overlay.style.cssText = 'position:absolute;left:0;top:0;pointer-events:none;' +
+      'width:' + layerRect.width + 'px;height:' + layerRect.height + 'px';
+    if (oldSnap) oldSnap.style.display = 'none';
+    return {
+      overlay: overlay, turningRect: turningRect, dpr: dpr, oldSnap: oldSnap,
+      gap: gap, foldX: null, foldY: null, backSnap: null, backRect: null,
+      behindSnap: null, sideGrip: false
+    };
   }
 
   function createOp(oldItems, direction, startPage, fromDrag) {
     var made = createLayer();
-    var oldEls = [];
-    for (var i = 0; i < oldItems.length; i++) {
-      var el = makeSnap(oldItems[i], made.rect);
-      made.layer.appendChild(el);
-      oldEls.push(el);
-    }
+    var layer = made.layer;
+    var oldEls = oldItems.map(function (item) {
+      var el = makeSnap(item, made.rect);
+      layer.appendChild(el);
+      return el;
+    });
+    var turningIndex = oldEls.length > 1
+      ? (direction > 0 ? oldEls.length - 1 : 0) : 0;
+    var turningRect = oldItems[turningIndex].rect;
+    var soft = null;
+    var turnShadow = null;
 
-    var softOverlay = null;
-    var softTurningIndex = 0;
-    var softTurningRect = null;
-    var softDpr = window.devicePixelRatio || 1;
-    var softOldSnap = null;
-    if (isSoftCover()) {
-      softTurningIndex = oldEls.length > 1
-        ? (direction > 0 ? oldEls.length - 1 : 0)
-        : 0;
-      softTurningRect = oldItems[softTurningIndex] ? oldItems[softTurningIndex].rect : null;
-      if (softTurningRect) {
-        softOverlay = document.createElement('canvas');
-        softOverlay.width = Math.max(1, Math.round(made.rect.width * softDpr));
-        softOverlay.height = Math.max(1, Math.round(made.rect.height * softDpr));
-        softOverlay.style.position = 'absolute';
-        softOverlay.style.left = '0px';
-        softOverlay.style.top = '0px';
-        softOverlay.style.width = made.rect.width + 'px';
-        softOverlay.style.height = made.rect.height + 'px';
-        softOverlay.style.pointerEvents = 'none';
-        softOverlay.style.zIndex = '5';
-        made.layer.appendChild(softOverlay);
-        softOldSnap = oldEls[softTurningIndex];
-        if (softOldSnap) softOldSnap.style.display = 'none';
+    if (SOFT) {
+      var gap = 0;
+      if (oldItems.length === 2) {
+        var other = oldItems[direction > 0 ? 0 : 1].rect;
+        gap = direction > 0
+          ? Math.max(0, turningRect.left - other.right)
+          : Math.max(0, other.left - turningRect.right);
       }
+      soft = createSoftState(made.rect, turningRect, gap, oldEls[turningIndex]);
+      layer.appendChild(soft.overlay);
+    } else {
+      // Keep the turning page above the other old page in both directions.
+      if (turningIndex !== oldEls.length - 1) layer.appendChild(oldEls[turningIndex]);
+      turnShadow = createShadow(oldEls[turningIndex],
+        direction > 0 ? 'left center' : 'right center');
     }
 
     return {
-      layer: made.layer,
-      layerRect: made.rect,
-      direction: direction,
-      oldItems: oldItems,
-      oldEls: oldEls,
-      oldNumbers: sortedNumbers(oldItems),
-      oldCount: oldItems.length,
-      startPage: startPage || 0,
-      fromDrag: !!fromDrag,
-      originYRatio: 0.5,
-      newItems: null,
-      newBuilt: false,
-      underEls: [],
-      downEls: [],
-      progress: 0,
-      mode: 'idle',
-      raf: null,
-      token: 0,
-      navigating: false,
-      navStarted: false,
-      commitPending: false,
-      reverting: false,
-      awaitingPageChange: false,
-      phase2Started: false,
-      checkTimer: null,
-      timeoutTimer: null,
-      drag: null,
-      softOverlay: softOverlay,
-      softTurningIndex: softTurningIndex,
-      softIncomingIndex: 0,
-      softTurningRect: softTurningRect,
-      softDpr: softDpr,
-      softOldSnap: softOldSnap,
-      softIncomingSnap: null,
-      softBackSnap: null,
-      softBehindSnap: null,
-      softSideGrip: false,
-      foldX: null,
-      foldY: null
+      layer: layer, layerRect: made.rect, direction: direction,
+      oldItems: oldItems, oldEls: oldEls, oldCount: oldItems.length,
+      oldNumbers: sortedNumbers(oldItems), startPage: startPage || 0,
+      fromDrag: !!fromDrag, originYRatio: 0.5, turningIndex: turningIndex,
+      progress: 0, raf: null, token: 0, newItems: null, newBuilt: false,
+      underEls: [], downEls: [], navigating: false, navStarted: false,
+      commitPending: false, reverting: false, awaitingPageChange: false,
+      phase2Started: false, checkTimer: null, timeoutTimer: null,
+      drag: null, soft: soft, turnShadow: turnShadow
     };
   }
 
@@ -245,275 +283,263 @@
     }
   }
 
+  function attachDragListeners() {
+    window.addEventListener('pointermove', onPointerMove, true);
+    window.addEventListener('pointerup', onPointerUp, true);
+    window.addEventListener('pointercancel', onPointerUp, true);
+  }
+
+  function detachDragListeners() {
+    window.removeEventListener('pointermove', onPointerMove, true);
+    window.removeEventListener('pointerup', onPointerUp, true);
+    window.removeEventListener('pointercancel', onPointerUp, true);
+  }
+
   function finishOp() {
     if (!op) return;
     if (op.raf) cancelAnimationFrame(op.raf);
     op.token++;
     clearNewWaitTimers(op);
     detachDragListeners();
-    if (op.layer && op.layer.parentNode) {
-      op.layer.parentNode.removeChild(op.layer);
-    }
+    if (op.layer && op.layer.parentNode) op.layer.parentNode.removeChild(op.layer);
     op = null;
   }
 
-  function clipPolygonHalf(poly, Mx, My, nx, ny, sign) {
+  // ---- Soft fold geometry ----
+
+  function softCorner(currentOp) {
+    var rect = currentOp.soft.turningRect;
+    return {
+      x: currentOp.direction > 0 ? rect.width : 0,
+      y: currentOp.soft.sideGrip ? rect.height / 2
+        : (currentOp.originYRatio < 0.5 ? 0 : rect.height)
+    };
+  }
+
+  function softFullFold(currentOp, progress) {
+    var rect = currentOp.soft.turningRect;
+    var corner = softCorner(currentOp);
+    var gap = currentOp.soft.gap;
+    // At progress 1 the crease sits in the middle of the page gap (the spine).
+    var spine = currentOp.direction > 0 ? -gap / 2 : rect.width + gap / 2;
+    var targetX = 2 * spine - corner.x;
+    return {
+      x: corner.x + (targetX - corner.x) * progress,
+      y: corner.y
+    };
+  }
+
+  function currentSoftFold(currentOp) {
+    var soft = currentOp.soft;
+    if (soft.foldX != null && soft.foldY != null) {
+      return { x: soft.foldX, y: soft.foldY };
+    }
+    return softFullFold(currentOp, currentOp.progress);
+  }
+
+  // Drag the corner relative to where it was gripped, so the fold starts
+  // closed at the visible page corner and stays inside the page bounds.
+  function updateSoftFold(currentOp, clientX, clientY) {
+    var soft = currentOp.soft;
+    var rect = soft.turningRect;
+    if (!rect || !currentOp.drag) return;
+    var corner = softCorner(currentOp);
+    var full = softFullFold(currentOp, 1);
+    var minX = Math.min(corner.x, full.x);
+    var maxX = Math.max(corner.x, full.x);
+    soft.foldX = clamp(corner.x + clientX - currentOp.drag.startX, minX, maxX);
+    soft.foldY = soft.sideGrip ? corner.y
+      : clamp(corner.y + clientY - currentOp.drag.startY, 0, rect.height);
+  }
+
+  function reflectPoint(pt, M, n) {
+    var d = (pt.x - M.x) * n.x + (pt.y - M.y) * n.y;
+    return { x: pt.x - 2 * d * n.x, y: pt.y - 2 * d * n.y };
+  }
+
+  function clipHalfPlane(poly, M, n, sign) {
     var out = [];
-    var n = poly.length;
-    if (n === 0) return out;
-    for (var i = 0; i < n; i++) {
-      var cur = poly[i];
-      var prev = poly[(i + n - 1) % n];
-      var fc = sign * ((cur.x - Mx) * nx + (cur.y - My) * ny);
-      var fp = sign * ((prev.x - Mx) * nx + (prev.y - My) * ny);
-      var curIn = fc >= -1e-9;
-      var prevIn = fp >= -1e-9;
-      if (curIn) {
-        if (!prevIn) {
-          out.push(segIntersectLine(prev, cur, Mx, My, nx, ny));
-        }
-        out.push({ x: cur.x, y: cur.y });
-      } else {
-        if (prevIn) {
-          out.push(segIntersectLine(prev, cur, Mx, My, nx, ny));
-        }
+    var count = poly.length;
+    for (var i = 0; i < count; i++) {
+      var a = poly[i];
+      var b = poly[(i + 1) % count];
+      var da = sign * ((a.x - M.x) * n.x + (a.y - M.y) * n.y);
+      var db = sign * ((b.x - M.x) * n.x + (b.y - M.y) * n.y);
+      var aIn = da >= -1e-9;
+      var bIn = db >= -1e-9;
+      if (aIn) out.push({ x: a.x, y: a.y });
+      if (aIn !== bIn) {
+        var t = da / (da - db);
+        out.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
       }
     }
     return out;
   }
 
-  function segIntersectLine(p1, p2, Mx, My, nx, ny) {
-    var d1 = (p1.x - Mx) * nx + (p1.y - My) * ny;
-    var d2 = (p2.x - Mx) * nx + (p2.y - My) * ny;
-    var denom = d1 - d2;
-    if (Math.abs(denom) < 1e-12) return { x: p1.x, y: p1.y };
-    var t = d1 / denom;
-    return { x: p1.x + (p2.x - p1.x) * t, y: p1.y + (p2.y - p1.y) * t };
-  }
-
-  function clipRectToHalfPlane(x0, y0, x1, y1, Mx, My, nx, ny, sign) {
-    var poly = [
-      { x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }
-    ];
-    return clipPolygonHalf(poly, Mx, My, nx, ny, sign);
-  }
-
-  function lineRectIntersections(Mx, My, nx, ny, x0, y0, x1, y1) {
-    var corners = [{ x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }];
-    var res = [];
-    for (var i = 0; i < 4; i++) {
-      var a = corners[i];
-      var b = corners[(i + 1) % 4];
-      var da = (a.x - Mx) * nx + (a.y - My) * ny;
-      var db = (b.x - Mx) * nx + (b.y - My) * ny;
-      if ((da >= 0) !== (db >= 0)) {
-        var t = da / (da - db);
-        res.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
-      }
+  function tracePoly(ctx, poly, ox, oy) {
+    ctx.beginPath();
+    for (var i = 0; i < poly.length; i++) {
+      var pt = poly[i];
+      if (i === 0) ctx.moveTo(ox + pt.x, oy + pt.y);
+      else ctx.lineTo(ox + pt.x, oy + pt.y);
     }
-    var uniq = [];
-    for (var k = 0; k < res.length; k++) {
-      var dup = false;
-      for (var l = 0; l < uniq.length; l++) {
-        if (Math.hypot(res[k].x - uniq[l].x, res[k].y - uniq[l].y) < 1e-6) { dup = true; break; }
-      }
-      if (!dup) uniq.push(res[k]);
-    }
-    return uniq;
+    ctx.closePath();
   }
 
-  function drawSoftFold(op, p) {
-    var ov = op.softOverlay;
-    if (!ov) return;
-    var pageRect = op.softTurningRect;
-    if (!pageRect) return;
-    var layerRect = op.layerRect;
-    var W = pageRect.width;
-    var H = pageRect.height;
-    var ox = pageRect.left - layerRect.left;
-    var oy = pageRect.top - layerRect.top;
+  function drawInPoly(ctx, poly, ox, oy, paint) {
+    if (poly.length < 3) return;
+    ctx.save();
+    tracePoly(ctx, poly, ox, oy);
+    ctx.clip();
+    paint();
+    ctx.restore();
+  }
+
+  function shadowGradient(ctx, x0, y0, x1, y1, alpha) {
+    var grad = ctx.createLinearGradient(x0, y0, x1, y1);
+    grad.addColorStop(0, 'rgba(0, 0, 0, ' + alpha.toFixed(3) + ')');
+    grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    return grad;
+  }
+
+  // Paint an image into a polygon and shade it toward one side of the crease.
+  function paintPoly(ctx, poly, ox, oy, LW, LH, image, snapRect, M, dir, len, alpha) {
+    drawInPoly(ctx, poly, ox, oy, function () {
+      if (image) ctx.drawImage(image, ox, oy, snapRect.width, snapRect.height);
+      else { ctx.fillStyle = '#fff'; ctx.fill(); }
+      if (alpha > 0.01) {
+        ctx.fillStyle = shadowGradient(ctx,
+          ox + M.x, oy + M.y,
+          ox + M.x + dir.x * len, oy + M.y + dir.y * len, alpha);
+        ctx.fillRect(0, 0, LW, LH);
+      }
+    });
+  }
+
+  function drawSoftFold(currentOp, p) {
+    var soft = currentOp.soft;
+    var overlay = soft.overlay;
+    var rect = soft.turningRect;
+    if (!overlay || !rect) return;
+
+    var layerRect = currentOp.layerRect;
+    var W = rect.width;
+    var H = rect.height;
+    var ox = rect.left - layerRect.left;
+    var oy = rect.top - layerRect.top;
     var LW = layerRect.width;
     var LH = layerRect.height;
-    var dpr = op.softDpr || 1;
-    var ctx = ov.getContext('2d');
-    if (!op.softBehindSnap && op.newItems && op.newItems.length) {
-      op.softBehindSnap = makeSnap(op.newItems[0], op.layerRect);
-    }
+    var ctx = overlay.getContext('2d');
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, ov.width, ov.height);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, overlay.width, overlay.height);
+    ctx.setTransform(soft.dpr, 0, 0, soft.dpr, 0, 0);
 
-    var dir = op.direction;
-    var originYRatio = (typeof op.originYRatio === 'number') ? op.originYRatio : 0.5;
-    var cornerX = dir > 0 ? W : 0;
-    var cornerY = op.softSideGrip ? (H / 2) : (originYRatio < 0.5 ? 0 : H);
-    var targetX = dir > 0 ? -W : W;
-    var targetY = op.softSideGrip ? cornerY : (cornerY === 0 ? H : 0);
+    var dir = currentOp.direction;
+    var corner = softCorner(currentOp);
+    var fold = currentSoftFold(currentOp);
+    var D = { x: fold.x, y: soft.sideGrip ? corner.y : fold.y };
+    if (Math.abs(D.x - corner.x) < 0.5 && Math.abs(D.y - corner.y) < 0.5) {
+      D.x = corner.x + (dir > 0 ? -1 : 1);
+      D.y = corner.y + (corner.y === 0 ? 1 : -1);
+    }
+    if (soft.sideGrip) D.y = corner.y;
 
-    var isDrag = !!op.drag;
-    var D;
-    if (isDrag && op.foldX != null && op.foldY != null) {
-      D = { x: op.foldX, y: op.foldY };
-    } else {
-      D = { x: cornerX + (targetX - cornerX) * p,
-            y: cornerY + (targetY - cornerY) * p };
-    }
-    if (op.softSideGrip) {
-      D.y = cornerY;
-    }
-    if (Math.abs(D.x - cornerX) < 0.5 && Math.abs(D.y - cornerY) < 0.5) {
-      D.x = cornerX + (dir > 0 ? -1 : 1);
-      D.y = cornerY + (cornerY === 0 ? 1 : -1);
-    }
-    if (op.softSideGrip) {
-      D.y = cornerY;
-    }
-
-    // Keep the fold from crossing the bound (spine) side: the crease must not
-    // intersect the spine edge within the page, so it cannot exceed the spine corners.
+    // Keep the crease from crossing the spine edge inside the page.
     var boundX = dir > 0 ? 0 : W;
-    for (var ci = 0; ci < 60; ci++) {
-      var cdx = D.x - cornerX;
-      var cdy = D.y - cornerY;
+    for (var i = 0; i < 60; i++) {
+      var cdx = D.x - corner.x;
+      var cdy = D.y - corner.y;
       if (Math.abs(cdy) < 1e-9) break;
-      var cMx = (cornerX + D.x) / 2;
-      var cMy = (cornerY + D.y) / 2;
-      var cy0 = cMy + (cdx * (cMx - boundX)) / cdy;
-      if (cy0 < 0 || cy0 > H) break;
-      if (cy0 < H / 2) D.y -= 2; else D.y += 2;
-      if (D.y < -H || D.y > 2 * H + H) break;
+      var cy = (corner.y + D.y) / 2 +
+        (cdx * ((corner.x + D.x) / 2 - boundX)) / cdy;
+      if (cy < 0 || cy > H) break;
+      D.y += cy < H / 2 ? -2 : 2;
+      if (D.y < -H || D.y > 3 * H) break;
     }
+    if (soft.sideGrip) D.y = corner.y;
 
-    var n = { x: D.x - cornerX, y: D.y - cornerY };
-    var len = Math.hypot(n.x, n.y) || 1;
-    n.x /= len; n.y /= len;
-    var M = { x: (cornerX + D.x) / 2, y: (cornerY + D.y) / 2 };
+    var nx = D.x - corner.x;
+    var ny = D.y - corner.y;
+    var length = Math.hypot(nx, ny) || 1;
+    var n = { x: nx / length, y: ny / length };
+    var M = { x: (corner.x + D.x) / 2, y: (corner.y + D.y) / 2 };
+    var page = [{ x: 0, y: 0 }, { x: W, y: 0 }, { x: W, y: H }, { x: 0, y: H }];
+    var behind = clipHalfPlane(page, M, n, -1);
+    var flat = clipHalfPlane(page, M, n, 1);
+    var flap = behind.map(function (pt) { return reflectPoint(pt, M, n); });
 
-    // Behind page (C-side): incoming page flat and stationary.
-    var polyBehind = clipRectToHalfPlane(0, 0, W, H, M.x + 0, M.y, n.x, n.y, -1);
-    if (polyBehind.length >= 3) {
-      ctx.save();
-      ctx.beginPath();
-      for (var bi = 0; bi < polyBehind.length; bi++) {
-        var bpt = polyBehind[bi];
-        if (bi === 0) ctx.moveTo(ox + bpt.x, oy + bpt.y);
-        else ctx.lineTo(ox + bpt.x, oy + bpt.y);
-      }
-      ctx.closePath();
-      ctx.clip();
-      var behindSnap = op.softBehindSnap;
-      if (behindSnap) {
-        ctx.drawImage(behindSnap, ox, oy, W, H);
-      } else {
-        ctx.fillStyle = '#ffffff';
-        ctx.fill();
-      }
-      ctx.restore();
-    }
+    // Fade shading in and out so the overlay matches the flat pages at both ends.
+    var fade = Math.sin(Math.PI * p);
+    var shadowLen = Math.max(16, Math.min(W, H) * 0.1);
 
-    // Unfolded (P-side): old page flat.
+    // Revealed page behind the lifted corner, shaded near the crease.
+    paintPoly(ctx, behind, ox, oy, LW, LH, soft.behindSnap, rect, M,
+      { x: -n.x, y: -n.y }, shadowLen, 0.28 * fade);
+    // Old page that is still flat.
+    drawInPoly(ctx, flat, ox, oy, function () {
+      if (soft.oldSnap) ctx.drawImage(soft.oldSnap, ox, oy, W, H);
+    });
+
+    // Folded flap: the part of the old page reflected across the crease,
+    // showing the back side (the incoming page) and shaded near the crease.
+    if (flap.length < 3) return;
     ctx.save();
-    var polyUnfold = clipRectToHalfPlane(0, 0, W, H, M.x, M.y, n.x, n.y, 1);
-    if (polyUnfold.length >= 3) {
-      ctx.beginPath();
-      for (var ui = 0; ui < polyUnfold.length; ui++) {
-        var upt = polyUnfold[ui];
-        if (ui === 0) ctx.moveTo(ox + upt.x, oy + upt.y);
-        else ctx.lineTo(ox + upt.x, oy + upt.y);
-      }
-      ctx.closePath();
-      ctx.clip();
-      if (op.softOldSnap) ctx.drawImage(op.softOldSnap, ox, oy, W, H);
+    ctx.beginPath();
+    ctx.rect(0, 0, LW, LH);
+    ctx.clip();
+    tracePoly(ctx, flap, ox, oy);
+    ctx.clip();
+    if (soft.backSnap && soft.backRect) {
+      var bx = soft.backRect.left - layerRect.left;
+      var by = soft.backRect.top - layerRect.top;
+      var bw = soft.backRect.width;
+      var bh = soft.backRect.height;
+      var spine = ox + (dir > 0 ? -soft.gap / 2 : W + soft.gap / 2);
+      var ar = 1 - 2 * n.x * n.x;
+      var br = -2 * n.x * n.y;
+      var dr = 1 - 2 * n.y * n.y;
+      var mx = ox + M.x;
+      var my = oy + M.y;
+      var sx = 2 * spine - bx - mx;
+      var sy = by - my;
+      // Mirror the back page onto the sheet, then reflect it across the crease.
+      ctx.save();
+      ctx.transform(-ar, -br, br, dr,
+        ar * sx + br * sy + mx, br * sx + dr * sy + my);
+      ctx.drawImage(soft.backSnap, 0, 0, bw, bh);
+      ctx.restore();
+    } else {
+      ctx.fillStyle = '#fff';
+      ctx.fill();
+    }
+    if (fade > 0.01) {
+      ctx.fillStyle = shadowGradient(ctx,
+        ox + M.x, oy + M.y,
+        ox + M.x + n.x * shadowLen, oy + M.y + n.y * shadowLen,
+        0.42 * fade);
+      ctx.fillRect(0, 0, LW, LH);
     }
     ctx.restore();
-
-    // Folded flap (reflected C-side): incoming page rotated 180, can extend
-    // over the other half of the book.
-    var polyFold = clipRectToHalfPlane(0, 0, W, H, M.x, M.y, n.x, n.y, -1);
-    var polyFlap = [];
-    for (var rf = 0; rf < polyFold.length; rf++) {
-      var rpt = polyFold[rf];
-      var rd = (rpt.x - M.x) * n.x + (rpt.y - M.y) * n.y;
-      polyFlap.push({ x: rpt.x - 2 * rd * n.x, y: rpt.y - 2 * rd * n.y });
-    }
-    if (polyFlap.length >= 3) {
-      ctx.save();
-      // clip to layer bounds so flap can extend over adjacent page but not outside viewer
-      ctx.beginPath();
-      ctx.rect(0, 0, LW, LH);
-      ctx.clip();
-      ctx.beginPath();
-      for (var fi = 0; fi < polyFlap.length; fi++) {
-        var fpt = polyFlap[fi];
-        if (fi === 0) ctx.moveTo(ox + fpt.x, oy + fpt.y);
-        else ctx.lineTo(ox + fpt.x, oy + fpt.y);
-      }
-      ctx.closePath();
-      ctx.clip();
-      var snap = op.softBackSnap;
-      if (snap) {
-        var ar = 1 - 2 * n.x * n.x;
-        var br = -2 * n.x * n.y;
-        var cr = -2 * n.x * n.y;
-        var dr = 1 - 2 * n.y * n.y;
-        var er = M.x - ar * M.x - cr * M.y;
-        var fr = M.y - br * M.x - dr * M.y;
-        // map incoming page (rotated 180) into the flap, offset by page origin
-        ctx.transform(-ar, -br, -cr, -dr,
-          ox + ar * W + cr * H + er,
-          oy + br * W + dr * H + fr);
-        ctx.scale(1, -1);
-        ctx.translate(0, -H);
-        ctx.drawImage(snap, 0, 0, W, H);
-      } else {
-        ctx.fillStyle = '#ffffff';
-        ctx.fill();
-      }
-      ctx.restore();
-    }
-
-    // Crease line shadow
-    var pts = lineRectIntersections(M.x, M.y, n.x, n.y, 0, 0, W, H);
-    if (pts.length >= 2) {
-      ctx.save();
-      ctx.strokeStyle = 'rgba(0,0,0,0.28)';
-      ctx.lineWidth = 3;
-      ctx.beginPath();
-      ctx.moveTo(ox + pts[0].x, oy + pts[0].y);
-      ctx.lineTo(ox + pts[1].x, oy + pts[1].y);
-      ctx.stroke();
-      ctx.restore();
-    }
-    return;
   }
+
+  // ---- Progress and animation ----
 
   function applyProgress(p) {
     if (!op) return;
-    p = Math.max(0, Math.min(1, p));
+    p = clamp(p, 0, 1);
     op.progress = p;
 
     var dir = op.direction;
     var turnAngle = dir > 0 ? -90 : 90;
-    var originY = 'center';
-    if (isSoftCover() && typeof op.originYRatio === 'number') {
-      originY = Math.max(0, Math.min(100, Math.round(op.originYRatio * 100))) + '%';
-    }
-    var turnOrigin = dir > 0
-      ? ('left ' + originY)
-      : ('right ' + originY);
+    var originY = SOFT ? Math.round(clamp(op.originYRatio, 0, 1) * 100) + '%' : 'center';
+    var turnOrigin = dir > 0 ? ('left ' + originY) : ('right ' + originY);
     var p1 = Math.min(1, p / 0.5);
     var p2 = Math.max(0, (p - 0.5) / 0.5);
-
-    var turningIndex = op.oldEls.length > 1
-      ? (dir > 0 ? op.oldEls.length - 1 : 0)
-      : 0;
     var fadeStatic = op.newBuilt && op.newItems.length === 1 && op.oldCount === 2;
 
-    for (var i = 0; i < op.oldEls.length; i++) {
-      var el = op.oldEls[i];
-      if (i === turningIndex) {
-        el.classList.add('flip-turn');
-        if (p < 0.5) {
+    op.oldEls.forEach(function (el, i) {
+      if (i === op.turningIndex) {
+        if (!SOFT && p < 0.5) {
           el.style.display = '';
           el.style.opacity = '1';
           setSnapTransform(el, turnOrigin, turnAngle * p1);
@@ -521,81 +547,76 @@
           el.style.display = 'none';
         }
       } else {
-        el.classList.remove('flip-turn');
         el.style.display = '';
         setSnapTransform(el, 'center center', 0);
         if (fadeStatic) {
-          if (p2 >= 1) {
-            el.style.display = 'none';
-          } else {
-            el.style.opacity = String(1 - p2);
-          }
+          if (p2 >= 1) el.style.display = 'none';
+          else el.style.opacity = String(1 - p2);
         } else {
           el.style.opacity = '1';
         }
       }
-    }
+    });
 
-    for (var j = 0; j < op.underEls.length; j++) {
-      var under = op.underEls[j];
-      if (isSoftCover()) {
-        under.style.display = 'none';
-        continue;
-      }
+    op.underEls.forEach(function (under) {
       under.style.display = '';
       under.style.opacity = '1';
       setSnapTransform(under, 'center center', 0);
       var clip = under.__flipClip;
       if (clip) {
-        var cf = p2;
         under.style.clipPath = 'inset(' +
-          (clip.top * (1 - cf)) + 'px ' +
-          (clip.right * (1 - cf)) + 'px ' +
-          (clip.bottom * (1 - cf)) + 'px ' +
-          (clip.left * (1 - cf)) + 'px)';
+          (clip.top * (1 - p2)) + 'px ' + (clip.right * (1 - p2)) + 'px ' +
+          (clip.bottom * (1 - p2)) + 'px ' + (clip.left * (1 - p2)) + 'px)';
       }
-    }
+    });
 
     if (op.newBuilt) {
-      for (var k = 0; k < op.downEls.length; k++) {
-        var down = op.downEls[k];
-        if (isSoftCover()) {
-          down.el.style.display = 'none';
-          continue;
-        }
+      op.downEls.forEach(function (down) {
         if (p2 <= 0) {
           down.el.style.display = 'none';
+          if (down.shadow) down.shadow.style.display = 'none';
         } else {
+          var angle = down.startAngle * (1 - p2);
           down.el.style.display = '';
           down.el.style.opacity = '1';
-          setSnapTransform(down.el, down.origin, down.startAngle * (1 - p2));
+          setSnapTransform(down.el, down.origin, angle);
+          setShadow(down.shadow, down.origin, angle);
         }
-      }
+      });
     }
 
-    if (isSoftCover() && op.softOverlay) {
-      drawSoftFold(op, p);
-    }
+    if (SOFT) drawSoftFold(op, p);
+    else setShadow(op.turnShadow, turnOrigin, turnAngle * p1);
   }
 
   function animateTo(to, ms, onDone) {
     if (!op) return;
-    if (op.raf) {
-      cancelAnimationFrame(op.raf);
-      op.raf = null;
-    }
+    if (op.raf) cancelAnimationFrame(op.raf);
     var from = op.progress;
     var token = ++op.token;
     var start = performance.now();
     var total = Math.max(1, duration(ms));
+    var softFrom = null;
+    var softTo = null;
+    if (SOFT && op.soft) {
+      softFrom = currentSoftFold(op);
+      softTo = softFullFold(op, to);
+      op.soft.foldX = softFrom.x;
+      op.soft.foldY = softFrom.y;
+    }
 
     function step(now) {
       if (!op || op.token !== token) return;
       var t = Math.min(1, (now - start) / total);
-      var eased = t < 0.5
-        ? 2 * t * t
-        : 1 - Math.pow(-2 * t + 2, 2) / 2;
-      applyProgress(from + (to - from) * eased);
+      var eased = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+      var p = from + (to - from) * eased;
+      if (softFrom) {
+        var span = to - from;
+        var k = Math.abs(span) > 1e-6 ? (p - from) / span : 1;
+        op.soft.foldX = softFrom.x + (softTo.x - softFrom.x) * k;
+        op.soft.foldY = softFrom.y + (softTo.y - softFrom.y) * k;
+      }
+      applyProgress(p);
       if (t < 1) {
         op.raf = requestAnimationFrame(step);
       } else {
@@ -608,13 +629,9 @@
 
   function animateCommit() {
     if (!op) return;
-    var ms;
-    if (op.progress < 0.5) {
-      ms = duration(PHASE1_MS) * (0.5 - op.progress) / 0.5 +
-        duration(PHASE2_MS);
-    } else {
-      ms = duration(PHASE2_MS) * (1 - op.progress) / 0.5;
-    }
+    var ms = op.progress < 0.5
+      ? duration(PHASE1_MS) * (0.5 - op.progress) / 0.5 + duration(PHASE2_MS)
+      : duration(PHASE2_MS) * (1 - op.progress) / 0.5;
     op.phase2Started = true;
     animateTo(1, Math.max(1, ms), finishOp);
   }
@@ -626,66 +643,38 @@
       animateCommit();
       return;
     }
-    if (op.fromDrag) return;
-    if (op.phase2Started || op.progress < 0.5) return;
+    if (op.fromDrag || op.phase2Started || op.progress < 0.5) return;
     op.phase2Started = true;
     var ms = duration(PHASE2_MS) * (1 - op.progress) / 0.5;
     animateTo(1, Math.max(1, ms), finishOp);
   }
 
-  function buildNewSnaps() {
-    if (!op || op.newBuilt) return false;
+  // ---- New page snapshots ----
 
-    var newItems = captureItems();
-    if (!newItems) return false;
-
-    if (op.startPage && !op.fromDrag && app.page !== op.startPage) {
-      op.direction = app.page > op.startPage ? 1 : -1;
-    }
-
-    var newCount = newItems.length;
-    var oldCount = op.oldCount;
-    var dir = op.direction;
-    var newEls = [];
-    for (var i = 0; i < newCount; i++) {
-      newEls.push(makeSnap(newItems[i], op.layerRect));
-    }
-
+  function transitionSpec(oldCount, newCount, dir, fromDrag) {
     var underIndices = [];
     var downSpecs = [];
-    var dragUnder = op.fromDrag && !(oldCount === 2 && newCount === 2);
-
+    var dragUnder = fromDrag && !(oldCount === 2 && newCount === 2);
     if (dragUnder) {
-      // While dragging, show the new page(s) flat under the old page(s), so
-      // the page behind the turning page is visible.
-      for (var u = 0; u < newCount; u++) {
-        underIndices.push(u);
-      }
+      for (var u = 0; u < newCount; u++) underIndices.push(u);
     } else if (oldCount === 2 && newCount === 2) {
-      if (dir > 0) {
-        underIndices.push(1);
-        downSpecs.push({ index: 0, origin: 'right center', startAngle: 90 });
-      } else {
-        underIndices.push(0);
-        downSpecs.push({ index: 1, origin: 'left center', startAngle: -90 });
-      }
+      underIndices.push(dir > 0 ? 1 : 0);
+      downSpecs.push(dir > 0
+        ? { index: 0, origin: 'right center', startAngle: 90 }
+        : { index: 1, origin: 'left center', startAngle: -90 });
     } else if (oldCount === 1 && newCount === 1) {
-      if (dir > 0) {
-        downSpecs.push({ index: 0, origin: 'left center', startAngle: -90 });
-      } else {
-        downSpecs.push({ index: 0, origin: 'right center', startAngle: 90 });
-      }
+      downSpecs.push(dir > 0
+        ? { index: 0, origin: 'left center', startAngle: -90 }
+        : { index: 0, origin: 'right center', startAngle: 90 });
     } else if (oldCount === 1 && newCount === 2) {
       // Cover opens into a two-page spread.
       downSpecs.push({ index: 0, origin: 'right center', startAngle: 90 });
       downSpecs.push({ index: 1, origin: 'left center', startAngle: -90 });
     } else if (oldCount === 2 && newCount === 1) {
       // Spread closes into a single page.
-      if (dir > 0) {
-        downSpecs.push({ index: 0, origin: 'left center', startAngle: -90 });
-      } else {
-        downSpecs.push({ index: 0, origin: 'right center', startAngle: 90 });
-      }
+      downSpecs.push(dir > 0
+        ? { index: 0, origin: 'left center', startAngle: -90 }
+        : { index: 0, origin: 'right center', startAngle: 90 });
     } else {
       for (var f = 0; f < newCount; f++) {
         downSpecs.push({
@@ -695,92 +684,77 @@
         });
       }
     }
+    return { underIndices: underIndices, downSpecs: downSpecs, dragUnder: dragUnder };
+  }
 
-    var turningIndex = op.oldEls.length > 1
-      ? (dir > 0 ? op.oldEls.length - 1 : 0)
-      : 0;
-    var turningEl = op.oldEls[turningIndex];
+  function buildNewSnaps() {
+    if (!op || op.newBuilt) return false;
+    var newItems = captureItems();
+    if (!newItems) return false;
+    if (op.startPage && !op.fromDrag && app.page !== op.startPage) {
+      op.direction = app.page > op.startPage ? 1 : -1;
+    }
 
-    var turnRect = op.oldItems[turningIndex] ? op.oldItems[turningIndex].rect : null;
-    for (var ui = 0; ui < underIndices.length; ui++) {
-      var underIndex = underIndices[ui];
-      var underEl = newEls[underIndex];
-      op.underEls.push(underEl);
-      if (dragUnder && turnRect) {
-        var itemRect = newItems[underIndex].rect;
-        var clipLeft = Math.max(itemRect.left, turnRect.left);
-        var clipTop = Math.max(itemRect.top, turnRect.top);
-        var clipRight = Math.min(itemRect.right, turnRect.right);
-        var clipBottom = Math.min(itemRect.bottom, turnRect.bottom);
-        if (clipRight > clipLeft && clipBottom > clipTop) {
-          var cLeft = clipLeft - itemRect.left;
-          var cTop = clipTop - itemRect.top;
-          var cRight = itemRect.right - clipRight;
-          var cBottom = itemRect.bottom - clipBottom;
-          if (cLeft > 0.5 || cTop > 0.5 || cRight > 0.5 || cBottom > 0.5) {
-            underEl.__flipClip = {
-              left: cLeft,
-              top: cTop,
-              right: cRight,
-              bottom: cBottom
+    var dir = op.direction;
+    var oldCount = op.oldCount;
+    var newCount = newItems.length;
+    var newEls = newItems.map(function (item) {
+      return makeSnap(item, op.layerRect);
+    });
+    var spec = transitionSpec(oldCount, newCount, dir, op.fromDrag);
+
+    if (SOFT) {
+      var soft = op.soft;
+      var grouped = oldCount === 2 && newCount === 2;
+      var backIndex = grouped ? (dir > 0 ? 0 : newCount - 1) : -1;
+      soft.backSnap = backIndex >= 0 ? newEls[backIndex] : null;
+      soft.backRect = backIndex >= 0 ? newItems[backIndex].rect : null;
+      var behindIndex;
+      if (spec.underIndices.length) behindIndex = spec.underIndices[0];
+      else if (newCount === 1) behindIndex = 0;
+      else behindIndex = dir > 0 ? newCount - 1 : 0;
+      soft.behindSnap = newEls[behindIndex] || newEls[0] || null;
+    } else {
+      var turningEl = op.oldEls[op.turningIndex];
+      var turnRect = op.oldItems[op.turningIndex].rect;
+      spec.underIndices.forEach(function (index) {
+        var underEl = newEls[index];
+        op.underEls.push(underEl);
+        if (spec.dragUnder) {
+          var itemRect = newItems[index].rect;
+          var left = Math.max(itemRect.left, turnRect.left);
+          var top = Math.max(itemRect.top, turnRect.top);
+          var right = Math.min(itemRect.right, turnRect.right);
+          var bottom = Math.min(itemRect.bottom, turnRect.bottom);
+          if (right > left && bottom > top) {
+            var clip = {
+              left: left - itemRect.left, top: top - itemRect.top,
+              right: itemRect.right - right, bottom: itemRect.bottom - bottom
             };
+            if (clip.left > 0.5 || clip.top > 0.5 ||
+                clip.right > 0.5 || clip.bottom > 0.5) {
+              underEl.__flipClip = clip;
+            }
           }
-        }
-      }
-      if (dragUnder) {
-        var firstOld = op.oldEls[0];
-        if (firstOld && firstOld.parentNode === op.layer) {
-          op.layer.insertBefore(underEl, firstOld);
-        } else {
-          op.layer.appendChild(underEl);
-        }
-      } else if (turningEl && turningEl.parentNode === op.layer) {
-        op.layer.insertBefore(underEl, turningEl);
-      } else {
-        op.layer.appendChild(underEl);
-      }
-    }
+          var firstOld = op.oldEls[0];
+          if (firstOld && firstOld.parentNode === op.layer) {
+            op.layer.insertBefore(underEl, firstOld);
+          } else op.layer.appendChild(underEl);
+        } else if (turningEl && turningEl.parentNode === op.layer) {
+          op.layer.insertBefore(underEl, turningEl);
+        } else op.layer.appendChild(underEl);
+      });
 
-    for (var d = 0; d < downSpecs.length; d++) {
-      var spec = downSpecs[d];
-      var downEl = newEls[spec.index];
-      downEl.style.display = 'none';
-      op.downEls.push({ el: downEl, origin: spec.origin, startAngle: spec.startAngle });
-      op.layer.appendChild(downEl);
-    }
-
-    if (isSoftCover()) {
-      var incomingIndex = 0;
-      var grouped = (oldCount === 2 && newCount === 2);
-      if (grouped) {
-        incomingIndex = dir > 0 ? 0 : (newCount - 1);
-      }
-      op.softIncomingIndex = incomingIndex;
-      if (grouped) {
-        op.softBackSnap = newEls[incomingIndex] || null;
-      } else {
-        op.softBackSnap = null;
-      }
-      var behindIndex = -1;
-      if (underIndices && underIndices.length) {
-        behindIndex = underIndices[0];
-      } else if (newEls.length === 1) {
-        behindIndex = 0;
-      } else if (newEls.length > 1) {
-        behindIndex = dir > 0 ? (newCount - 1) : 0;
-      }
-      if (behindIndex >= 0 && behindIndex < newEls.length) {
-        op.softBehindSnap = newEls[behindIndex];
-      } else {
-        op.softBehindSnap = newEls.length ? newEls[0] : null;
-      }
-      op.softIncomingSnap = op.softBehindSnap;
-      for (var hu = 0; hu < op.underEls.length; hu++) {
-        if (op.underEls[hu]) op.underEls[hu].style.display = 'none';
-      }
-      for (var hd = 0; hd < op.downEls.length; hd++) {
-        if (op.downEls[hd] && op.downEls[hd].el) op.downEls[hd].el.style.display = 'none';
-      }
+      spec.downSpecs.forEach(function (downSpec) {
+        var downEl = newEls[downSpec.index];
+        downEl.style.display = 'none';
+        op.layer.appendChild(downEl);
+        op.downEls.push({
+          el: downEl, origin: downSpec.origin,
+          startAngle: downSpec.startAngle,
+          shadow: createShadow(downEl, downSpec.origin)
+        });
+      });
     }
 
     op.newItems = newItems;
@@ -793,19 +767,9 @@
 
   function checkNewReady() {
     if (!op || op.newBuilt || !op.navigating) return;
-    if (!isPageMode()) {
-      finishOp();
-      return;
-    }
-    var pages = getDisplayedPages();
-    if (!pages.length) return;
-    for (var i = 0; i < pages.length; i++) {
-      if (!pageIsRendered(pages[i])) return;
-    }
-    var nums = sortedNumbers(pages.map(function (pageEl, index) {
-      return { pageNumber: parseInt(pageEl.getAttribute('data-page-number'), 10) };
-    }));
-    if (sameNumbers(op.oldNumbers, nums)) {
+    if (!isPageMode()) { finishOp(); return; }
+    if (!allDisplayedRendered()) return;
+    if (sameNumbers(op.oldNumbers, displayedNumbers())) {
       finishOp();
       return;
     }
@@ -840,31 +804,27 @@
       return;
     }
 
-    // Extra pagechanging events from one navigation (for example going back a
-    // spread) arrive before the new page is ready. Keep the original snapshot.
+    // Extra pagechanging events from one navigation arrive before the new page
+    // is ready. Keep the original snapshot.
     if (op && op.navigating && !op.newBuilt) return;
 
     finishOp();
-
     var oldItems = captureItems();
     if (!oldItems) return;
-
     var direction = evt.pageNumber >= evt.previous ? 1 : -1;
     op = createOp(oldItems, direction, evt.previous, false);
     startWaitingForNew();
     animateTo(0.5, duration(PHASE1_MS), maybeStartPhase2);
   }
 
-  function onPageRendered() {
-    checkNewReady();
-  }
+  function onPageRendered() { checkNewReady(); }
 
   function onScrollModeChanged() {
-    if (!isPageMode()) {
-      finishOp();
-    }
+    if (!isPageMode()) finishOp();
     updateCursorStyle();
   }
+
+  // ---- Pointer input ----
 
   function isInteractiveTarget(target) {
     if (!target || !target.closest) return false;
@@ -873,64 +833,42 @@
     );
   }
 
-  function edgeZoneWidth(width) {
-    return Math.min(90, width * 0.1);
-  }
+  function edgeZoneWidth(width) { return Math.min(90, width * 0.1); }
 
-  function detectCorner(x, y) {
-    if (!isPageMode() || !app.pdfViewer) return null;
-    var pages = getDisplayedPages();
-    if (!pages.length) return null;
-    var rects = [];
-    for (var i = 0; i < pages.length; i++) {
-      var rect = pages[i].getBoundingClientRect();
-      if (rect.width > 2 && rect.height > 2) {
-        rects.push({ rect: rect });
-      }
-    }
-    if (!rects.length) return null;
-    rects.sort(function (a, b) { return a.rect.left - b.rect.left; });
-    var leftRect = rects[0].rect;
-    var rightRect = rects[rects.length - 1].rect;
+  function hitPageEdge(rect, x, y, direction) {
+    var isRight = direction > 0;
+    var edgeX = isRight ? rect.right : rect.left;
+    var cornerX = Math.min(CORNER_SIZE, rect.width * 0.3);
+    var cornerY = Math.min(CORNER_SIZE, rect.height * 0.3);
+    var inCornerX = isRight
+      ? x >= edgeX - cornerX && x <= edgeX + 8
+      : x >= edgeX - 8 && x <= edgeX + cornerX;
+    var inCornerY = y >= rect.top - 8 && y <= rect.top + cornerY ||
+      y >= rect.bottom - cornerY && y <= rect.bottom + 8;
+    if (inCornerX && inCornerY) return { direction: direction, pageRect: rect };
 
-    var zoneX = Math.min(CORNER_SIZE, rightRect.width * 0.3);
-    var zoneY = Math.min(CORNER_SIZE, rightRect.height * 0.3);
-    var nearRightX = x >= rightRect.right - zoneX && x <= rightRect.right + 8;
-    var nearBottom = y >= rightRect.bottom - zoneY && y <= rightRect.bottom + 8;
-    var nearTop = y >= rightRect.top - 8 && y <= rightRect.top + zoneY;
-    if (app.page < app.pagesCount && nearRightX && (nearBottom || nearTop)) {
-      return { direction: 1, pageRect: rightRect };
-    }
-
-    var zoneX2 = Math.min(CORNER_SIZE, leftRect.width * 0.3);
-    var zoneY2 = Math.min(CORNER_SIZE, leftRect.height * 0.3);
-    var nearLeftX = x >= leftRect.left - 8 && x <= leftRect.left + zoneX2;
-    var nearBottom2 = y >= leftRect.bottom - zoneY2 && y <= leftRect.bottom + 8;
-    var nearTop2 = y >= leftRect.top - 8 && y <= leftRect.top + zoneY2;
-    if (app.page > 1 && nearLeftX && (nearBottom2 || nearTop2)) {
-      return { direction: -1, pageRect: leftRect };
-    }
-
-    var sideX = Math.min(SIDE_GRIP_SIZE, rightRect.width * 0.25);
-    var sideNearRight = x >= rightRect.right - sideX && x <= rightRect.right + 8;
-    var sideInY = y >= rightRect.top - 8 && y <= rightRect.bottom + 8;
-    if (app.page < app.pagesCount && sideNearRight && sideInY) {
-      return { direction: 1, pageRect: rightRect, side: true };
-    }
-
-    var sideX2 = Math.min(SIDE_GRIP_SIZE, leftRect.width * 0.25);
-    var sideNearLeft = x >= leftRect.left - 8 && x <= leftRect.left + sideX2;
-    var sideInY2 = y >= leftRect.top - 8 && y <= leftRect.bottom + 8;
-    if (app.page > 1 && sideNearLeft && sideInY2) {
-      return { direction: -1, pageRect: leftRect, side: true };
+    var sideX = Math.min(SIDE_GRIP_SIZE, rect.width * 0.25);
+    var inSideX = isRight
+      ? x >= edgeX - sideX && x <= edgeX + 8
+      : x >= edgeX - 8 && x <= edgeX + sideX;
+    if (inSideX && y >= rect.top - 8 && y <= rect.bottom + 8) {
+      return { direction: direction, pageRect: rect, side: true };
     }
     return null;
   }
 
-  function detachDragListeners() {
-    window.removeEventListener('pointermove', onPointerMove, true);
-    window.removeEventListener('pointerup', onPointerUp, true);
-    window.removeEventListener('pointercancel', onPointerUp, true);
+  function detectCorner(x, y) {
+    if (!isPageMode() || !app.pdfViewer) return null;
+    var rects = getDisplayedPages().map(getContentRect)
+      .filter(function (rect) { return rect.width > 2 && rect.height > 2; })
+      .sort(function (a, b) { return a.left - b.left; });
+    if (!rects.length) return null;
+    var hit = null;
+    if (app.page < app.pagesCount) {
+      hit = hitPageEdge(rects[rects.length - 1], x, y, 1);
+    }
+    if (!hit && app.page > 1) hit = hitPageEdge(rects[0], x, y, -1);
+    return hit;
   }
 
   function beginPageMove() {
@@ -965,26 +903,13 @@
     clearNewWaitTimers(myOp);
     myOp.navigating = false;
     if (app.page !== myOp.startPage) {
-      try {
-        app.page = myOp.startPage;
-      } catch (e) {}
+      try { app.page = myOp.startPage; } catch (e) {}
     }
     var started = performance.now();
     function waitOld() {
       if (!op || op !== myOp) return;
-      var pages = getDisplayedPages();
-      var nums = sortedNumbers(pages.map(function (pageEl) {
-        return { pageNumber: parseInt(pageEl.getAttribute('data-page-number'), 10) };
-      }));
-      var ready = sameNumbers(myOp.oldNumbers, nums);
-      if (ready) {
-        for (var i = 0; i < pages.length; i++) {
-          if (!pageIsRendered(pages[i])) {
-            ready = false;
-            break;
-          }
-        }
-      }
+      var ready = sameNumbers(myOp.oldNumbers, displayedNumbers()) &&
+        allDisplayedRendered();
       if (ready || performance.now() - started > 800) {
         finishOp();
         return;
@@ -998,14 +923,41 @@
     if (!op) return;
     clearNewWaitTimers(op);
     op.navigating = false;
-    op.mode = 'animating';
     animateTo(0, duration(CANCEL_MS), restoreOldAndFinish);
+  }
+
+  function startDragOp(oldItems, hit, startX, startY, pointerId, side, moved) {
+    op = createOp(oldItems, hit.direction, app.page, true);
+    op.originYRatio = clamp(
+      (startY - hit.pageRect.top) / Math.max(1, hit.pageRect.height), 0, 1);
+    if (SOFT) {
+      op.soft.sideGrip = !!side;
+      if (op.soft.sideGrip) op.originYRatio = 0.5;
+    }
+    op.drag = {
+      pointerId: pointerId, startX: startX, startY: startY,
+      pageWidth: hit.pageRect.width, ratio: 0, moved: !!moved
+    };
+    if (SOFT) updateSoftFold(op, startX, startY);
+    applyProgress(0);
+
+    var container = getViewerContainer();
+    if (container) {
+      container.style.cursor = 'grabbing';
+      try { container.setPointerCapture(pointerId); } catch (e) {}
+    }
+    attachDragListeners();
+  }
+
+  function capturePendingGrip() {
+    var container = getViewerContainer();
+    if (!container) return;
+    try { container.setPointerCapture(pendingGrip.pointerId); } catch (e) {}
   }
 
   function onPointerDown(evt) {
     if (!isPageMode() || evt.button !== 0 || op || pendingGrip) return;
     if (isInteractiveTarget(evt.target)) return;
-
     var hit = detectCorner(evt.clientX, evt.clientY);
     if (!hit) return;
 
@@ -1013,64 +965,19 @@
       // Wait for real horizontal movement before starting a drag, so a plain
       // click near the side still turns the page normally.
       pendingGrip = {
-        pointerId: evt.pointerId,
-        startX: evt.clientX,
-        startY: evt.clientY,
-        direction: hit.direction,
-        pageRect: hit.pageRect,
-        side: true
+        pointerId: evt.pointerId, startX: evt.clientX, startY: evt.clientY,
+        direction: hit.direction, pageRect: hit.pageRect
       };
-      var pendingContainer = getViewerContainer();
-      if (pendingContainer) {
-        try {
-          pendingContainer.setPointerCapture(evt.pointerId);
-        } catch (e) {}
-      }
-      window.addEventListener('pointermove', onPointerMove, true);
-      window.addEventListener('pointerup', onPointerUp, true);
-      window.addEventListener('pointercancel', onPointerUp, true);
+      capturePendingGrip();
+      attachDragListeners();
       return;
     }
 
     var oldItems = captureItems();
     if (!oldItems) return;
-
     evt.preventDefault();
     suppressClickUntil = Date.now() + CLICK_SUPPRESS_MS;
-
-    op = createOp(oldItems, hit.direction, app.page, true);
-    op.originYRatio = Math.max(0, Math.min(1,
-      (evt.clientY - hit.pageRect.top) / Math.max(1, hit.pageRect.height)));
-    if (isSoftCover()) {
-      op.softSideGrip = !!hit.side;
-      if (op.softSideGrip) op.originYRatio = 0.5;
-    }
-    if (isSoftCover() && op.softTurningRect) {
-      op.foldX = evt.clientX - op.softTurningRect.left;
-      op.foldY = evt.clientY - op.softTurningRect.top;
-    }
-    op.mode = 'drag';
-    op.drag = {
-      pointerId: evt.pointerId,
-      startX: evt.clientX,
-      startY: evt.clientY,
-      pageWidth: hit.pageRect.width,
-      ratio: 0,
-      moved: false,
-      originYRatio: op.originYRatio
-    };
-    applyProgress(0);
-
-    var container = getViewerContainer();
-    if (container) {
-      container.style.cursor = 'grabbing';
-      try {
-        container.setPointerCapture(evt.pointerId);
-      } catch (e) {}
-    }
-    window.addEventListener('pointermove', onPointerMove, true);
-    window.addEventListener('pointerup', onPointerUp, true);
-    window.addEventListener('pointercancel', onPointerUp, true);
+    startDragOp(oldItems, hit, evt.clientX, evt.clientY, evt.pointerId, false, false);
   }
 
   function onPointerMove(evt) {
@@ -1084,42 +991,12 @@
 
       pendingGrip = null;
       var oldItems = captureItems();
-      if (!oldItems) {
-        detachDragListeners();
-        return;
-      }
+      if (!oldItems) { detachDragListeners(); return; }
       suppressClickUntil = Date.now() + CLICK_SUPPRESS_MS;
-      op = createOp(oldItems, pg.direction, app.page, true);
-      op.originYRatio = Math.max(0, Math.min(1,
-        (pg.startY - pg.pageRect.top) / Math.max(1, pg.pageRect.height)));
-      if (isSoftCover()) {
-        op.softSideGrip = !!pg.side;
-        if (op.softSideGrip) op.originYRatio = 0.5;
-      }
-      if (isSoftCover() && op.softTurningRect) {
-        op.foldX = pg.startX - op.softTurningRect.left;
-        op.foldY = pg.startY - op.softTurningRect.top;
-      }
-      op.mode = 'drag';
-      op.drag = {
-        pointerId: pg.pointerId,
-        startX: pg.startX,
-        startY: pg.startY,
-        pageWidth: pg.pageRect.width,
-        ratio: 0,
-        moved: true,
-        originYRatio: op.originYRatio
-      };
-      applyProgress(0);
-
-      var gripContainer = getViewerContainer();
-      if (gripContainer) {
-        gripContainer.style.cursor = 'grabbing';
-        try {
-          gripContainer.setPointerCapture(evt.pointerId);
-        } catch (e) {}
-      }
-      var firstRatio = Math.max(0, Math.min(1, startDx / pg.pageRect.width));
+      startDragOp(oldItems, { direction: pg.direction, pageRect: pg.pageRect },
+        pg.startX, pg.startY, evt.pointerId, true, true);
+      updateSoftFold(op, evt.clientX, evt.clientY);
+      var firstRatio = clamp(startDx / pg.pageRect.width, 0, 1);
       op.drag.ratio = firstRatio;
       applyProgress(firstRatio);
       beginPageMove();
@@ -1129,20 +1006,14 @@
 
     if (!op || !op.drag || evt.pointerId !== op.drag.pointerId) return;
     var drag = op.drag;
+    if (Math.abs(evt.clientX - drag.startX) > 6 ||
+        Math.abs(evt.clientY - drag.startY) > 6) drag.moved = true;
     var dx = op.direction > 0
       ? drag.startX - evt.clientX
       : evt.clientX - drag.startX;
-    if (Math.abs(evt.clientX - drag.startX) > 6 ||
-        Math.abs(evt.clientY - drag.startY) > 6) {
-      drag.moved = true;
-    }
-    if (dx < 0) dx = 0;
-    var ratio = Math.max(0, Math.min(1, dx / drag.pageWidth));
+    var ratio = clamp(dx / drag.pageWidth, 0, 1);
     drag.ratio = ratio;
-    if (isSoftCover() && op.softTurningRect) {
-      op.foldX = evt.clientX - op.softTurningRect.left;
-      op.foldY = evt.clientY - op.softTurningRect.top;
-    }
+    if (SOFT) updateSoftFold(op, evt.clientX, evt.clientY);
     if (drag.moved && !op.navStarted) beginPageMove();
     applyProgress(ratio);
     evt.preventDefault();
@@ -1162,18 +1033,13 @@
     var container = getViewerContainer();
     if (container) {
       container.style.cursor = '';
-      try {
-        container.releasePointerCapture(evt.pointerId);
-      } catch (e) {}
+      try { container.releasePointerCapture(evt.pointerId); } catch (e) {}
     }
     suppressClickUntil = Date.now() + CLICK_SUPPRESS_MS;
 
-    var commit = evt.type !== 'pointercancel' &&
-      drag.moved &&
+    var commit = evt.type !== 'pointercancel' && drag.moved &&
       drag.ratio >= DRAG_START_RATIO;
-
     if (commit) {
-      op.mode = 'animating';
       var ok = op.navStarted ? true : beginPageMove();
       op.drag = null;
       if (!ok) {
@@ -1195,12 +1061,11 @@
     }
 
     op.drag = null;
-    if (op.navStarted) {
-      cancelWithRestore();
-    } else {
-      animateTo(0, duration(CANCEL_MS), finishOp);
-    }
+    if (op.navStarted) cancelWithRestore();
+    else animateTo(0, duration(CANCEL_MS), finishOp);
   }
+
+  // ---- Click and cursor ----
 
   function onViewerClick(evt) {
     if (!isPageMode() || evt.button !== 0 || evt.defaultPrevented) return;
@@ -1212,14 +1077,12 @@
     var container = evt.currentTarget;
     var rect = container.getBoundingClientRect();
     var x = evt.clientX - rect.left;
-    var w = rect.width;
-    var zone = edgeZoneWidth(w);
-
+    var zone = edgeZoneWidth(rect.width);
     if (x <= zone) {
       evt.preventDefault();
       app.pdfViewer.previousPage();
       container.style.cursor = '';
-    } else if (x >= w - zone) {
+    } else if (x >= rect.width - zone) {
       evt.preventDefault();
       app.pdfViewer.nextPage();
       container.style.cursor = '';
@@ -1233,24 +1096,21 @@
       return;
     }
     var cursor = '';
-    var hit = detectCorner(evt.clientX, evt.clientY);
-    if (hit) {
+    if (detectCorner(evt.clientX, evt.clientY)) {
       cursor = 'grab';
     } else {
       var rect = container.getBoundingClientRect();
       var x = evt.clientX - rect.left;
-      var w = rect.width;
-      var zone = edgeZoneWidth(w);
+      var zone = edgeZoneWidth(rect.width);
       if (x <= zone && app.page > 1) cursor = 'w-resize';
-      else if (x >= w - zone && app.page < app.pagesCount) cursor = 'e-resize';
+      else if (x >= rect.width - zone && app.page < app.pagesCount) cursor = 'e-resize';
     }
     if (container.style.cursor !== cursor) container.style.cursor = cursor;
   }
 
   function updateCursorStyle() {
     var container = getViewerContainer();
-    if (!container) return;
-    if (!isPageMode() && container.style.cursor && !op) {
+    if (container && !isPageMode() && container.style.cursor && !op) {
       container.style.cursor = '';
     }
   }
@@ -1258,11 +1118,9 @@
   function setup() {
     app = window.PDFViewerApplication;
     if (!app || !app.eventBus) return;
-    eventBus = app.eventBus;
-
-    eventBus.on('pagechanging', onPageChanging);
-    eventBus.on('pagerendered', onPageRendered);
-    eventBus.on('scrollmodechanged', onScrollModeChanged);
+    app.eventBus.on('pagechanging', onPageChanging);
+    app.eventBus.on('pagerendered', onPageRendered);
+    app.eventBus.on('scrollmodechanged', onScrollModeChanged);
 
     var container = getViewerContainer();
     if (container) {
@@ -1273,7 +1131,6 @@
         if (!op) container.style.cursor = '';
       });
     }
-
   }
 
   document.addEventListener('webviewerloaded', function () {
